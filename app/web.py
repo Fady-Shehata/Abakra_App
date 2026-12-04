@@ -120,17 +120,73 @@ def dashboard(request: Request, db: Session, user: models.User):
 # --------------------------------------------------------------------------- #
 # Teams
 # --------------------------------------------------------------------------- #
-@router.get("/teams", response_class=HTMLResponse)
-def teams_page(request: Request, db: Session = Depends(get_db),
-               user: models.User = Depends(require_admin)):
+def _render_teams(request: Request, db: Session, user: models.User,
+                  tournament_filter: int | None = None, summary: dict | None = None):
+    tournaments = db.query(models.Tournament).order_by(models.Tournament.id).all()
+    membership: dict[int, set[int]] = {}
+    for tt in db.query(models.TournamentTeam).all():
+        membership.setdefault(tt.team_id, set()).add(tt.tournament_id)
     teams = db.query(models.Team).order_by(models.Team.name).all()
-    return render(request, db, "teams.html", user=user, teams=teams, summary=None)
+    if tournament_filter:
+        teams = [tm for tm in teams if tournament_filter in membership.get(tm.id, set())]
+    return render(request, db, "teams.html", user=user, teams=teams, summary=summary,
+                  tournaments=tournaments, membership=membership,
+                  tournament_filter=tournament_filter)
+
+
+def _team_has_matches(db: Session, tournament_id: int, team_id: int) -> bool:
+    return db.query(models.Match).filter(
+        models.Match.tournament_id == tournament_id,
+        (models.Match.team_a_id == team_id) | (models.Match.team_b_id == team_id),
+    ).first() is not None
+
+
+def _assign_team_tournaments(db: Session, team_id: int, tournament_ids: list[int],
+                             remove_others: bool = True) -> list[int]:
+    """Put a team in the given tournaments. With ``remove_others`` it is also
+    taken out of the rest, except tournaments where it already has matches.
+    Returns ids of tournaments it was kept in because of matches."""
+    wanted = set(tournament_ids)
+    valid = {tid for (tid,) in db.query(models.Tournament.id).all()}
+    current = {tt.tournament_id: tt for tt in db.query(models.TournamentTeam).filter_by(team_id=team_id)}
+    kept: list[int] = []
+    for tid in wanted & valid - set(current):
+        db.add(models.TournamentTeam(tournament_id=tid, team_id=team_id))
+    if remove_others:
+        for tid, row in current.items():
+            if tid in wanted:
+                continue
+            if _team_has_matches(db, tid, team_id):
+                kept.append(tid)
+                continue
+            db.delete(row)
+    return kept
+
+
+@router.get("/teams", response_class=HTMLResponse)
+def teams_page(request: Request, tournament: str = "", db: Session = Depends(get_db),
+               user: models.User = Depends(require_admin)):
+    tid = int(tournament) if tournament.isdigit() else None
+    return _render_teams(request, db, user, tournament_filter=tid)
+
+
+@router.post("/teams/{team_id}/tournaments")
+def team_set_tournaments(team_id: int, tournament_ids: list[int] = Form(default=[]),
+                         back: str = Form("/teams"),
+                         db: Session = Depends(get_db), user: models.User = Depends(require_admin)):
+    if db.get(models.Team, team_id):
+        _assign_team_tournaments(db, team_id, tournament_ids)
+        db.commit()
+        security.audit(db, user.id, "assign_team_tournaments",
+                       f"team={team_id} tournaments={sorted(tournament_ids)}")
+    return RedirectResponse(back if back.startswith("/teams") else "/teams", 302)
 
 
 @router.post("/teams/create")
 def team_create(request: Request, name: str = Form(...), level: str = Form(""),
                 member_count: int = Form(0),
                 members: str = Form(""), member_names: list[str] = Form(default=[]), status: str = Form("active"),
+                tournament_ids: list[int] = Form(default=[]),
                 db: Session = Depends(get_db), user: models.User = Depends(require_admin)):
     names = [m.strip() for m in member_names if m and m.strip()]
     if not names and members.strip():
@@ -151,6 +207,8 @@ def team_create(request: Request, name: str = Form(...), level: str = Form(""),
         team.members.append(models.TeamMember(name=n))
     team.member_count = len(unique_names) if unique_names else member_count
     db.add(team)
+    db.flush()
+    _assign_team_tournaments(db, team.id, tournament_ids, remove_others=False)
     db.commit()
     security.audit(db, user.id, "create_team", team.name)
     return RedirectResponse("/teams", 302)
@@ -217,11 +275,17 @@ def team_delete(team_id: int, db: Session = Depends(get_db), user: models.User =
 
 @router.post("/teams/import")
 async def teams_import(request: Request, file: UploadFile = File(...),
+                       tournament_ids: list[int] = Form(default=[]),
                        db: Session = Depends(get_db), user: models.User = Depends(require_admin)):
-    from . import excel_import
+    from . import excel_import, question_store as qs
     summary = await _save_and_run(file, lambda p, n: excel_import.import_teams_workbook(db, p, n))
-    teams = db.query(models.Team).order_by(models.Team.name).all()
-    return render(request, db, "teams.html", user=user, teams=teams, summary=summary)
+    keys = set(summary.get("team_keys") or [])
+    if tournament_ids and keys:
+        for team in db.query(models.Team).all():
+            if qs.normalize(team.name).lower() in keys:
+                _assign_team_tournaments(db, team.id, tournament_ids, remove_others=False)
+        db.commit()
+    return _render_teams(request, db, user, summary=summary)
 
 
 # --------------------------------------------------------------------------- #

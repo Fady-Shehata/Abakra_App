@@ -203,6 +203,7 @@ def import_teams_workbook(db: Session, temp_path: Path, original_name: str) -> d
         "teams_imported": 0,
         "duplicate_teams_skipped": 0,
         "invalid_rows": 0,
+        "team_keys": [],  # normalized names of every valid team row (new or existing)
         "warnings": [],
         "errors": [],
         "duration_seconds": 0.0,
@@ -260,6 +261,8 @@ def import_teams_workbook(db: Session, temp_path: Path, original_name: str) -> d
                 summary["invalid_rows"] += 1
                 continue
             key = qs.normalize(name).lower()
+            if key not in summary["team_keys"]:
+                summary["team_keys"].append(key)
             if key in existing or key in seen:
                 summary["duplicate_teams_skipped"] += 1
                 continue

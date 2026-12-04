@@ -46,6 +46,15 @@
       <p class="help">اكتب اسمًا واضغط Enter، أو الصق عدة أسماء مفصولة بفواصل / أسطر جديدة وسيتم إضافتها تلقائيًا.</p>
       <label>{{ t('status') }}</label>
       <select name="status"><option value="active">{{ t('active') }}</option><option value="inactive">{{ t('inactive') }}</option></select>
+      {% if tournaments %}
+      <label style="margin-top:14px">{{ t('tournaments') }}</label>
+      <div class="tournament-checks">
+        {% for tr in tournaments %}
+        <label><input type="checkbox" name="tournament_ids" value="{{ tr.id }}" style="width:auto"
+                      {% if tournament_filter == tr.id %}checked{% endif %}> {{ tr.name }}</label>
+        {% endfor %}
+      </div>
+      {% endif %}
       <button class="btn primary mt" type="submit">{{ t('create') }}</button>
     </form>
   </div>
@@ -59,6 +68,16 @@
         <span id="teams-import-file-name" class="file-name">لم يتم اختيار ملف</span>
       </div>
       <p class="help">أعمدة مدعومة: اسم الفريق / Team، المرحلة / Level، الأعضاء / Members، أو أعمدة "عضو 1"، "عضو 2".</p>
+      {% if tournaments %}
+      <p class="help">الفرق الموجودة في الملف (الجديدة والموجودة مسبقاً) تُضاف إلى البطولات المحددة.</p>
+      <label style="margin-top:14px">{{ t('tournaments') }}</label>
+      <div class="tournament-checks">
+        {% for tr in tournaments %}
+        <label><input type="checkbox" name="tournament_ids" value="{{ tr.id }}" style="width:auto"
+                      {% if tournament_filter == tr.id %}checked{% endif %}> {{ tr.name }}</label>
+        {% endfor %}
+      </div>
+      {% endif %}
       <button class="btn mt" type="submit">{{ t('import_from_excel') }}</button>
     </form>
   </div>
@@ -68,7 +87,18 @@
   <h3>{{ t('teams') }} <span class="member-count-badge">{{ teams|length }}</span></h3>
   <div class="filter-bar">
     <input type="search" data-filter="#teams-table" placeholder="🔎 بحث بالاسم أو المرحلة..." />
+    {% if tournaments %}
+    <form method="get" action="/teams" style="display:inline">
+      <select name="tournament" onchange="this.form.submit()" style="width:auto">
+        <option value="">{{ t('tournaments') }}: الكل</option>
+        {% for tr in tournaments %}
+        <option value="{{ tr.id }}" {% if tournament_filter == tr.id %}selected{% endif %}>{{ tr.name }}</option>
+        {% endfor %}
+      </select>
+    </form>
+    {% endif %}
   </div>
+  <p class="help">حدد بطولات كل فريق ثم اضغط 💾. لا يمكن إزالة فريق من بطولة لعب فيها مباريات بالفعل.</p>
   <table id="teams-table">
     <thead>
       <tr>
@@ -77,6 +107,7 @@
         <th>{{ t('member_count') }}</th>
         <th>{{ t('members') }}</th>
         <th>{{ t('status') }}</th>
+        <th>{{ t('tournaments') }}</th>
         <th>{{ t('actions') }}</th>
       </tr>
     </thead>
@@ -101,6 +132,18 @@
       </td>
       <td>{% if team.is_active %}<span class="badge on">{{ t('active') }}</span>{% else %}<span class="badge off">{{ t('inactive') }}</span>{% endif %}</td>
       <td>
+        {% if tournaments %}
+        <form method="post" action="/teams/{{ team.id }}/tournaments" class="tournament-checks">
+          <input type="hidden" name="back" value="/teams{% if tournament_filter %}?tournament={{ tournament_filter }}{% endif %}">
+          {% for tr in tournaments %}
+          <label><input type="checkbox" name="tournament_ids" value="{{ tr.id }}" style="width:auto"
+                        {% if tr.id in membership.get(team.id, []) %}checked{% endif %}> {{ tr.name }}</label>
+          {% endfor %}
+          <button class="btn sm ghost" type="submit" title="{{ t('save') }}">💾</button>
+        </form>
+        {% else %}<span class="muted">—</span>{% endif %}
+      </td>
+      <td>
         <button
           type="button"
           class="btn sm edit-team"
@@ -115,7 +158,7 @@
         </form>
       </td>
     </tr>
-    {% else %}<tr><td colspan="6" class="muted">—</td></tr>{% endfor %}
+    {% else %}<tr><td colspan="7" class="muted">—</td></tr>{% endfor %}
     </tbody>
   </table>
 </div>
