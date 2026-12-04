@@ -287,3 +287,31 @@ def test_tournament_category_scope(db_session):
     db_session.refresh(m)
     assert [c["name"] for c in ge.regular_categories(db_session, m.session)] == ["أيام الخليقة"]
     assert [c["name"] for c in ge.remaining_by_category(db_session, m.session.id)] == ["أيام الخليقة"]
+
+
+def test_admin_assigns_category_to_tournaments(admin_client, db_session):
+    from app import game as ge
+
+    cat = make_category(db_session, "السقوط")
+    t1 = models.Tournament(name="خامسه")
+    t2 = models.Tournament(name="سادسه")
+    db_session.add_all([t1, t2])
+    db_session.commit()
+
+    page = admin_client.get("/categories")
+    assert page.status_code == 200 and "خامسه" in page.text
+
+    admin_client.post(f"/categories/{cat.id}/tournaments", data={"tournament_ids": [t1.id, t2.id]})
+    db_session.expire_all()
+    assert cat.id in ge.tournament_category_ids(db_session.get(models.Tournament, t1.id))
+    assert cat.id in ge.tournament_category_ids(db_session.get(models.Tournament, t2.id))
+
+    admin_client.post(f"/categories/{cat.id}/tournaments", data={"tournament_ids": [t2.id]})
+    db_session.expire_all()
+    assert cat.id not in ge.tournament_category_ids(db_session.get(models.Tournament, t1.id))
+    assert cat.id in ge.tournament_category_ids(db_session.get(models.Tournament, t2.id))
+
+    admin_client.post("/categories/bulk-create", data={"names": ["جديدة"], "tournament_ids": [t1.id]})
+    db_session.expire_all()
+    new_cat = db_session.query(models.Category).filter_by(name="جديدة").one()
+    assert ge.tournament_category_ids(db_session.get(models.Tournament, t1.id)) == [new_cat.id]

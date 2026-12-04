@@ -1220,3 +1220,7 @@ input[type="file"]::file-selector-button:hover {
   body { background: #fff; color: #000; }
   .card { box-shadow: none; border: 1px solid #ccc; }
 }
+
+/* Category -> tournament assignment checkboxes */
+.tournament-checks { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
+.tournament-checks label { display: inline-flex; align-items: center; gap: 4px; margin: 0; white-space: nowrap; font-weight: normal; }

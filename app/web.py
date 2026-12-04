@@ -233,7 +233,34 @@ def categories_page(request: Request, db: Session = Depends(get_db),
     cats = db.query(models.Category).order_by(models.Category.id).all()
     counts = {c.id: db.query(models.Question).filter_by(category_id=c.id, is_active=True).count()
               for c in cats}
-    return render(request, db, "categories.html", user=user, categories=cats, counts=counts)
+    tournaments = db.query(models.Tournament).order_by(models.Tournament.id).all()
+    assigned = {t.id: set(game_engine.tournament_category_ids(t)) for t in tournaments}
+    return render(request, db, "categories.html", user=user, categories=cats, counts=counts,
+                  tournaments=tournaments, assigned=assigned)
+
+
+def _assign_category_tournaments(db: Session, cid: int, tournament_ids: list[int]) -> None:
+    """Make ``cid`` belong to exactly the given tournaments."""
+    wanted = set(tournament_ids)
+    for t in db.query(models.Tournament).all():
+        ids = game_engine.tournament_category_ids(t)
+        if t.id in wanted and cid not in ids:
+            game_engine.set_tournament_category_ids(t, ids + [cid])
+        elif t.id not in wanted and cid in ids:
+            game_engine.set_tournament_category_ids(t, [i for i in ids if i != cid])
+
+
+@router.post("/categories/{cid}/tournaments")
+def category_set_tournaments(cid: int, tournament_ids: list[int] = Form(default=[]),
+                             db: Session = Depends(get_db),
+                             user: models.User = Depends(require_admin)):
+    cat = db.get(models.Category, cid)
+    if cat:
+        _assign_category_tournaments(db, cid, tournament_ids)
+        db.commit()
+        security.audit(db, user.id, "assign_category_tournaments",
+                       f"id={cid} tournaments={sorted(tournament_ids)}")
+    return RedirectResponse("/categories", 302)
 
 
 @router.post("/categories/create")
@@ -251,6 +278,7 @@ def category_create(name: str = Form(...), is_regular: str = Form("on"),
 @router.post("/categories/bulk-create")
 def category_bulk_create(names: list[str] = Form(default=[]),
                          is_regular: str = Form("on"), on_wheel: str = Form("on"),
+                         tournament_ids: list[int] = Form(default=[]),
                          db: Session = Depends(get_db),
                          user: models.User = Depends(require_admin)):
     seen: set[str] = set()
@@ -262,9 +290,13 @@ def category_bulk_create(names: list[str] = Form(default=[]),
         seen.add(name.lower())
         if db.query(models.Category).filter_by(name=name).first():
             continue
-        db.add(models.Category(name=name,
-                               is_regular=(is_regular == "on"),
-                               on_wheel=(on_wheel == "on")))
+        cat = models.Category(name=name,
+                              is_regular=(is_regular == "on"),
+                              on_wheel=(on_wheel == "on"))
+        db.add(cat)
+        db.flush()
+        if tournament_ids:
+            _assign_category_tournaments(db, cat.id, tournament_ids)
         created += 1
     if created:
         db.commit()
@@ -351,6 +383,7 @@ def category_delete(cid: int, db: Session = Depends(get_db),
             if changed:
                 session.state_json = json.dumps(state, ensure_ascii=False)
         db.query(models.QuestionImport).filter_by(category_id=cid).delete(synchronize_session=False)
+        _assign_category_tournaments(db, cid, [])
         db.delete(cat)
         db.commit()
         security.audit(db, user.id, "delete_category", f"id={cid} name={name} questions={len(question_ids)}")

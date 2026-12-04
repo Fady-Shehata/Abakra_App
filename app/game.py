@@ -58,6 +58,17 @@ def tournament_category_ids(tournament: Optional[models.Tournament]) -> list[int
         return []
 
 
+def set_tournament_category_ids(tournament: models.Tournament, ids: list[int]) -> None:
+    try:
+        settings = json.loads(tournament.settings_json) if tournament.settings_json else {}
+    except json.JSONDecodeError:
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+    settings["category_ids"] = [int(i) for i in ids]
+    tournament.settings_json = json.dumps(settings, ensure_ascii=False)
+
+
 def regular_categories(db: Session, session: Optional[models.GameSession] = None) -> list[dict]:
     """Regular categories played in a session's tournament.
 

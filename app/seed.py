@@ -18,6 +18,7 @@ REGULAR_CATEGORIES = [
 ]
 SPECIAL_CATEGORY = "أبونا بيسأل"
 EHED_CLEANUP_KEY = "data_cleanup_ehbed_sah_v1"
+CATEGORY_SCOPE_KEY = "tournament_category_scope_v1"
 
 # Category name -> initial workbook (best-effort auto-import on first run)
 INITIAL_WORKBOOKS = {
@@ -93,6 +94,7 @@ def seed_initial_data() -> None:
         _remove_ehbed_questions(db)
         _auto_import_initial_workbooks(db)
         _seed_grade_tournaments(db)
+        _assign_unscoped_tournament_categories(db)
         _sync_updated_theology_workbook(db)
         _verify_deployment_question_data(db)
     finally:
@@ -129,7 +131,7 @@ def _seed_grade_tournaments(db) -> None:
     """
     if os.environ.get("ABAKRA_SKIP_AUTOIMPORT"):
         return
-    from . import excel_import
+    from . import excel_import, game
     for t_name, categories in GRADE_TOURNAMENTS.items():
         cat_ids: list[int] = []
         for cat_name, rel in categories:
@@ -146,18 +148,31 @@ def _seed_grade_tournaments(db) -> None:
                 except Exception:
                     db.rollback()
 
-        tournament = db.query(models.Tournament).filter_by(name=t_name).first()
-        if not tournament:
+        # Only assign categories when the tournament is first created; after
+        # that the admin manages the assignment from the categories page.
+        if not db.query(models.Tournament).filter_by(name=t_name).first():
             tournament = models.Tournament(name=t_name, status="draft")
+            game.set_tournament_category_ids(tournament, cat_ids)
             db.add(tournament)
-        try:
-            settings = json.loads(tournament.settings_json) if tournament.settings_json else {}
-        except json.JSONDecodeError:
-            settings = {}
-        if settings.get("category_ids") != cat_ids:
-            settings["category_ids"] = cat_ids
-            tournament.settings_json = json.dumps(settings, ensure_ascii=False)
-        db.commit()
+            db.commit()
+
+
+def _assign_unscoped_tournament_categories(db) -> None:
+    """One-time: give tournaments without an explicit category list the
+    categories they were implicitly playing (every unclaimed regular one)."""
+    if db.get(models.ApplicationSetting, CATEGORY_SCOPE_KEY):
+        return
+    from . import game
+    tournaments = db.query(models.Tournament).all()
+    unscoped = [t for t in tournaments if not game.tournament_category_ids(t)]
+    if unscoped:
+        claimed = {cid for t in tournaments for cid in game.tournament_category_ids(t)}
+        ids = [c.id for c in db.query(models.Category).filter_by(is_regular=True)
+               .order_by(models.Category.id) if c.id not in claimed]
+        for t in unscoped:
+            game.set_tournament_category_ids(t, ids)
+    db.add(models.ApplicationSetting(key=CATEGORY_SCOPE_KEY, value=str(len(unscoped))))
+    db.commit()
 
 
 def _remove_ehbed_questions(db) -> int:
