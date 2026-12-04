@@ -19,6 +19,8 @@ REGULAR_CATEGORIES = [
 SPECIAL_CATEGORY = "أبونا بيسأل"
 EHED_CLEANUP_KEY = "data_cleanup_ehbed_sah_v1"
 CATEGORY_SCOPE_KEY = "tournament_category_scope_v1"
+GRADE_TEAMS_KEY = "grade_tournament_teams_v1"
+GRADE_TEAMS = ["Team A", "Team B", "Team C", "Team D"]
 
 # Category name -> initial workbook (best-effort auto-import on first run)
 INITIAL_WORKBOOKS = {
@@ -95,6 +97,7 @@ def seed_initial_data() -> None:
         _auto_import_initial_workbooks(db)
         _seed_grade_tournaments(db)
         _assign_unscoped_tournament_categories(db)
+        _seed_grade_teams(db)
         _sync_updated_theology_workbook(db)
         _verify_deployment_question_data(db)
     finally:
@@ -172,6 +175,26 @@ def _assign_unscoped_tournament_categories(db) -> None:
         for t in unscoped:
             game.set_tournament_category_ids(t, ids)
     db.add(models.ApplicationSetting(key=CATEGORY_SCOPE_KEY, value=str(len(unscoped))))
+    db.commit()
+
+
+def _seed_grade_teams(db) -> None:
+    """One-time: add the starter teams to both grade tournaments. Runs once
+    (guarded by a setting) so later deletes/renames are respected."""
+    if os.environ.get("ABAKRA_SKIP_AUTOIMPORT") or db.get(models.ApplicationSetting, GRADE_TEAMS_KEY):
+        return
+    tournaments = [t for t in (db.query(models.Tournament).filter_by(name=n).first()
+                               for n in GRADE_TOURNAMENTS) if t]
+    for name in GRADE_TEAMS:
+        team = db.query(models.Team).filter_by(name=name).first()
+        if not team:
+            team = models.Team(name=name, member_count=0, is_active=True)
+            db.add(team)
+            db.flush()
+        for t in tournaments:
+            if not db.query(models.TournamentTeam).filter_by(tournament_id=t.id, team_id=team.id).first():
+                db.add(models.TournamentTeam(tournament_id=t.id, team_id=team.id))
+    db.add(models.ApplicationSetting(key=GRADE_TEAMS_KEY, value=",".join(GRADE_TEAMS)))
     db.commit()
 
 
