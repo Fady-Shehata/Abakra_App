@@ -177,7 +177,10 @@ def _assign_team_tournaments(db: Session, team_id: int, tournament_ids: list[int
     valid = {tid for (tid,) in db.query(models.Tournament.id).all()}
     current = {tt.tournament_id: tt for tt in db.query(models.TournamentTeam).filter_by(team_id=team_id)}
     kept: list[int] = []
+    team = db.get(models.Team, team_id)
     for tid in wanted & valid - set(current):
+        if team and scope.team_name_taken(db, tid, team.name, exclude_team_id=team_id):
+            continue  # that tournament already has a team with this name
         db.add(models.TournamentTeam(tournament_id=tid, team_id=team_id))
     if remove_others:
         for tid, row in current.items():
@@ -227,17 +230,28 @@ def team_create(request: Request, name: str = Form(...), level: str = Form(""),
             continue
         seen.add(key)
         unique_names.append(n)
-    team = models.Team(name=name.strip(), level=(level.strip() or None),
-                       member_count=len(names) or member_count,
-                       is_active=(status == "active"))
-    for n in unique_names:
-        team.members.append(models.TeamMember(name=n))
-    team.member_count = len(unique_names) if unique_names else member_count
-    db.add(team)
-    db.flush()
-    _assign_team_tournaments(db, team.id, tournament_ids, remove_others=False)
-    db.commit()
-    security.audit(db, user.id, "create_team", team.name)
+    team_name = name.strip()
+    # Each selected tournament gets its own team; names are unique per tournament.
+    targets: list[int | None] = sorted(set(tournament_ids)) or [None]
+    created = 0
+    for tid in targets:
+        if tid is not None and not db.get(models.Tournament, tid):
+            continue
+        if not team_name or scope.team_name_taken(db, tid, team_name):
+            continue
+        team = models.Team(name=team_name, level=(level.strip() or None),
+                           is_active=(status == "active"))
+        for n in unique_names:
+            team.members.append(models.TeamMember(name=n))
+        team.member_count = len(unique_names) if unique_names else member_count
+        db.add(team)
+        db.flush()
+        if tid is not None:
+            db.add(models.TournamentTeam(tournament_id=tid, team_id=team.id))
+        created += 1
+    if created:
+        db.commit()
+        security.audit(db, user.id, "create_team", f"{team_name} x{created}")
     return RedirectResponse("/teams", 302)
 
 
@@ -250,9 +264,9 @@ def team_update(team_id: int, name: str = Form(...), level: str = Form(""),
         return RedirectResponse("/teams", 302)
     new_name = (name or "").strip()
     if new_name and new_name != team.name:
-        # avoid unique-constraint collisions
-        clash = db.query(models.Team).filter(models.Team.name == new_name,
-                                             models.Team.id != team.id).first()
+        # names are unique within each tournament the team plays in
+        tids = [tt.tournament_id for tt in db.query(models.TournamentTeam).filter_by(team_id=team.id)] or [None]
+        clash = any(scope.team_name_taken(db, tid, new_name, exclude_team_id=team.id) for tid in tids)
         if not clash:
             team.name = new_name
     team.level = (level or "").strip() or None
@@ -304,14 +318,10 @@ def team_delete(team_id: int, db: Session = Depends(get_db), user: models.User =
 async def teams_import(request: Request, file: UploadFile = File(...),
                        tournament_ids: list[int] = Form(default=[]),
                        db: Session = Depends(get_db), user: models.User = Depends(require_admin)):
-    from . import excel_import, question_store as qs
-    summary = await _save_and_run(file, lambda p, n: excel_import.import_teams_workbook(db, p, n))
-    keys = set(summary.get("team_keys") or [])
-    if tournament_ids and keys:
-        for team in db.query(models.Team).all():
-            if qs.normalize(team.name).lower() in keys:
-                _assign_team_tournaments(db, team.id, tournament_ids, remove_others=False)
-        db.commit()
+    from . import excel_import
+    valid = [tid for tid in sorted(set(tournament_ids)) if db.get(models.Tournament, tid)]
+    summary = await _save_and_run(
+        file, lambda p, n: excel_import.import_teams_workbook(db, p, n, tournament_ids=valid))
     return _render_teams(request, db, user, summary=summary)
 
 
@@ -747,8 +757,10 @@ def tournament_detail(tid: int, request: Request, db: Session = Depends(get_db),
     if not t:
         return RedirectResponse("/tournaments", 302)
     scope.set_current_tournament(request, t.id)  # opening a tournament switches to it
-    all_teams = db.query(models.Team).filter_by(is_active=True).order_by(models.Team.name).all()
     part_ids = {tt.team_id for tt in t.teams}
+    taken = {scope.team_name_key(tt.team.name) for tt in t.teams if tt.team}
+    all_teams = [tm for tm in db.query(models.Team).filter_by(is_active=True).order_by(models.Team.name).all()
+                 if tm.id in part_ids or scope.team_name_key(tm.name) not in taken]
     group_tables = []
     for g in t.groups:
         group_tables.append({"group": g, "rows": standings_mod.compute_group_standings(db, t, g)})
@@ -784,7 +796,10 @@ def _bracket_view(db: Session, t: models.Tournament):
 @router.post("/tournaments/{tid}/add-team")
 def tournament_add_team(tid: int, team_id: int = Form(...), db: Session = Depends(get_db),
                         user: models.User = Depends(require_admin)):
-    if not db.query(models.TournamentTeam).filter_by(tournament_id=tid, team_id=team_id).first():
+    team = db.get(models.Team, team_id)
+    if team and db.get(models.Tournament, tid) and \
+            not db.query(models.TournamentTeam).filter_by(tournament_id=tid, team_id=team_id).first() and \
+            not scope.team_name_taken(db, tid, team.name):
         db.add(models.TournamentTeam(tournament_id=tid, team_id=team_id))
         db.commit()
     return RedirectResponse(f"/tournaments/{tid}", 302)
@@ -800,9 +815,11 @@ def tournament_add_teams(tid: int, team_ids: list[int] = Form(default=[]),
             continue
         exists = db.query(models.TournamentTeam).filter_by(
             tournament_id=tid, team_id=team_id).first()
-        if exists:
+        team = db.get(models.Team, team_id)
+        if exists or not team or scope.team_name_taken(db, tid, team.name):
             continue
         db.add(models.TournamentTeam(tournament_id=tid, team_id=team_id))
+        db.flush()
         added += 1
     if added:
         db.commit()

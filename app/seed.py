@@ -179,21 +179,23 @@ def _assign_unscoped_tournament_categories(db) -> None:
 
 
 def _seed_grade_teams(db) -> None:
-    """One-time: add the starter teams to both grade tournaments. Runs once
-    (guarded by a setting) so later deletes/renames are respected."""
+    """One-time: give each grade tournament its own four starter teams.
+    Guarded by a setting so later deletes/renames are respected."""
     if os.environ.get("ABAKRA_SKIP_AUTOIMPORT") or db.get(models.ApplicationSetting, GRADE_TEAMS_KEY):
         return
-    tournaments = [t for t in (db.query(models.Tournament).filter_by(name=n).first()
-                               for n in GRADE_TOURNAMENTS) if t]
-    for name in GRADE_TEAMS:
-        team = db.query(models.Team).filter_by(name=name).first()
-        if not team:
+    from . import scope
+    for t_name in GRADE_TOURNAMENTS:
+        tournament = db.query(models.Tournament).filter_by(name=t_name).first()
+        if not tournament:
+            continue
+        for name in GRADE_TEAMS:
+            if scope.team_name_taken(db, tournament.id, name):
+                continue
             team = models.Team(name=name, member_count=0, is_active=True)
             db.add(team)
             db.flush()
-        for t in tournaments:
-            if not db.query(models.TournamentTeam).filter_by(tournament_id=t.id, team_id=team.id).first():
-                db.add(models.TournamentTeam(tournament_id=t.id, team_id=team.id))
+            db.add(models.TournamentTeam(tournament_id=tournament.id, team_id=team.id))
+            db.flush()
     db.add(models.ApplicationSetting(key=GRADE_TEAMS_KEY, value=",".join(GRADE_TEAMS)))
     db.commit()
 

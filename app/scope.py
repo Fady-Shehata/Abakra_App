@@ -63,3 +63,22 @@ def team_ids(db: Session, tournament: Optional[models.Tournament]) -> Optional[s
     if tournament is None:
         return None
     return {tt.team_id for tt in tournament.teams}
+
+
+def team_name_key(name: str) -> str:
+    from . import question_store as qs
+    return qs.normalize(name).lower()
+
+
+def team_name_taken(db: Session, tournament_id: Optional[int], name: str,
+                    exclude_team_id: Optional[int] = None) -> bool:
+    """Team names are unique within a tournament. ``tournament_id=None``
+    checks the pool of teams that are not in any tournament."""
+    key = team_name_key(name)
+    if tournament_id is None:
+        in_any = {tid for (tid,) in db.query(models.TournamentTeam.team_id)}
+        candidates = [t for t in db.query(models.Team).all() if t.id not in in_any]
+    else:
+        candidates = [tt.team for tt in db.query(models.TournamentTeam).filter_by(tournament_id=tournament_id)
+                      if tt.team]
+    return any(t.id != exclude_team_id and team_name_key(t.name) == key for t in candidates)

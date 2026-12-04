@@ -195,7 +195,11 @@ def _match_header(label: str, options: set[str]) -> bool:
     return qs.normalize(label).lower() in {qs.normalize(o).lower() for o in options}
 
 
-def import_teams_workbook(db: Session, temp_path: Path, original_name: str) -> dict:
+def import_teams_workbook(db: Session, temp_path: Path, original_name: str,
+                          tournament_ids: Optional[list[int]] = None) -> dict:
+    """Import teams. With ``tournament_ids`` each tournament gets its own copy
+    of every team; names are unique per tournament (``None`` = teams that are
+    not in any tournament)."""
     started = time.time()
     summary = {
         "workbook_name": original_name,
@@ -203,7 +207,6 @@ def import_teams_workbook(db: Session, temp_path: Path, original_name: str) -> d
         "teams_imported": 0,
         "duplicate_teams_skipped": 0,
         "invalid_rows": 0,
-        "team_keys": [],  # normalized names of every valid team row (new or existing)
         "warnings": [],
         "errors": [],
         "duration_seconds": 0.0,
@@ -218,8 +221,16 @@ def import_teams_workbook(db: Session, temp_path: Path, original_name: str) -> d
         summary["errors"].append("corrupted_file")
         return summary
 
-    existing = {qs.normalize(n).lower() for (n,) in db.query(models.Team.name).all()}
-    seen: set[str] = set()
+    from . import scope
+    targets: list[Optional[int]] = list(tournament_ids or []) or [None]
+    taken: dict[Optional[int], set[str]] = {}
+    for tid in targets:
+        if tid is None:
+            in_any = {team_id for (team_id,) in db.query(models.TournamentTeam.team_id)}
+            names = [t.name for t in db.query(models.Team).all() if t.id not in in_any]
+        else:
+            names = [tt.team.name for tt in db.query(models.TournamentTeam).filter_by(tournament_id=tid) if tt.team]
+        taken[tid] = {scope.team_name_key(n) for n in names}
 
     for ws in wb.worksheets:
         rows = list(ws.iter_rows(values_only=True))
@@ -260,10 +271,9 @@ def import_teams_workbook(db: Session, temp_path: Path, original_name: str) -> d
             if not name:
                 summary["invalid_rows"] += 1
                 continue
-            key = qs.normalize(name).lower()
-            if key not in summary["team_keys"]:
-                summary["team_keys"].append(key)
-            if key in existing or key in seen:
+            key = scope.team_name_key(name)
+            new_targets = [tid for tid in targets if key not in taken[tid]]
+            if not new_targets:
                 summary["duplicate_teams_skipped"] += 1
                 continue
 
@@ -282,13 +292,17 @@ def import_teams_workbook(db: Session, temp_path: Path, original_name: str) -> d
                 if lv:
                     level_val = lv
 
-            team = models.Team(name=name, level=level_val,
-                               member_count=len(members), is_active=True)
-            for m in members:
-                team.members.append(models.TeamMember(name=m))
-            db.add(team)
-            seen.add(key)
-            summary["teams_imported"] += 1
+            for tid in new_targets:
+                team = models.Team(name=name, level=level_val,
+                                   member_count=len(members), is_active=True)
+                for m in members:
+                    team.members.append(models.TeamMember(name=m))
+                db.add(team)
+                if tid is not None:
+                    db.flush()
+                    db.add(models.TournamentTeam(tournament_id=tid, team_id=team.id))
+                taken[tid].add(key)
+                summary["teams_imported"] += 1
 
     wb.close()
     db.commit()
