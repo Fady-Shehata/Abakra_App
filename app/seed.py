@@ -28,6 +28,26 @@ INITIAL_WORKBOOKS = {
     "معلومات عامة": "output/final/معلومات_عامة.xlsx",
 }
 
+# Grade tournaments: tournament name -> [(category name, workbook)], built by
+# scripts/build_grade_workbooks.py. Each tournament plays only its own categories.
+GRADE_TOURNAMENTS = {
+    "عباقرة خامسه": [
+        ("أيام الخليقة", "output/final/عباقرة_خامسه/أيام_الخليقة.xlsx"),
+        ("السقوط", "output/final/عباقرة_خامسه/السقوط.xlsx"),
+        ("ابناء ادم (قايين وهابيل)", "output/final/عباقرة_خامسه/ابناء_ادم_قايين_وهابيل.xlsx"),
+        ("نوح وبرج بابل", "output/final/عباقرة_خامسه/نوح_وبرج_بابل.xlsx"),
+        ("ابراهيم", "output/final/عباقرة_خامسه/ابراهيم.xlsx"),
+    ],
+    "عباقرة سادسه": [
+        ("أبونا إسحق", "output/final/عباقرة_سادسه/أبونا_إسحق.xlsx"),
+        ("أبونا يعقوب", "output/final/عباقرة_سادسه/أبونا_يعقوب.xlsx"),
+        ("يوسف الصديق", "output/final/عباقرة_سادسه/يوسف_الصديق.xlsx"),
+        ("موسى النبي", "output/final/عباقرة_سادسه/موسى_النبي.xlsx"),
+        ("يشوع بن نون", "output/final/عباقرة_سادسه/يشوع_بن_نون.xlsx"),
+        ("عصر القضاة", "output/final/عباقرة_سادسه/عصر_القضاة.xlsx"),
+    ],
+}
+
 
 def seed_initial_data() -> None:
     db = SessionLocal()
@@ -72,6 +92,7 @@ def seed_initial_data() -> None:
 
         _remove_ehbed_questions(db)
         _auto_import_initial_workbooks(db)
+        _seed_grade_tournaments(db)
         _sync_updated_theology_workbook(db)
         _verify_deployment_question_data(db)
     finally:
@@ -98,6 +119,45 @@ def _auto_import_initial_workbooks(db) -> None:
         except Exception:
             # never break startup on import issues
             db.rollback()
+
+
+def _seed_grade_tournaments(db) -> None:
+    """Create the grade tournaments with their own categories and question banks.
+
+    Idempotent: existing tournaments/categories are reused, and a category's
+    workbook is imported only while that category has no questions.
+    """
+    if os.environ.get("ABAKRA_SKIP_AUTOIMPORT"):
+        return
+    from . import excel_import
+    for t_name, categories in GRADE_TOURNAMENTS.items():
+        cat_ids: list[int] = []
+        for cat_name, rel in categories:
+            cat = db.query(models.Category).filter_by(name=cat_name).first()
+            if not cat:
+                cat = models.Category(name=cat_name, is_regular=True, on_wheel=True)
+                db.add(cat)
+                db.commit()
+            cat_ids.append(cat.id)
+            path = config.BASE_DIR / rel
+            if path.exists() and not db.query(models.Question).filter_by(category_id=cat.id).first():
+                try:
+                    excel_import.import_questions_workbook(db, path, path.name, cat, user_id=None)
+                except Exception:
+                    db.rollback()
+
+        tournament = db.query(models.Tournament).filter_by(name=t_name).first()
+        if not tournament:
+            tournament = models.Tournament(name=t_name, status="draft")
+            db.add(tournament)
+        try:
+            settings = json.loads(tournament.settings_json) if tournament.settings_json else {}
+        except json.JSONDecodeError:
+            settings = {}
+        if settings.get("category_ids") != cat_ids:
+            settings["category_ids"] = cat_ids
+            tournament.settings_json = json.dumps(settings, ensure_ascii=False)
+        db.commit()
 
 
 def _remove_ehbed_questions(db) -> int:

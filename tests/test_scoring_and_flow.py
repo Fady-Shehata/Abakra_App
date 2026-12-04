@@ -267,3 +267,23 @@ def test_wheel_three_spins_each_and_joker(db_session, monkeypatch):
     assert st["wheel"]["spins_a"] == 0
     assert st["wheel"]["spins_b"] == 0
     assert st["last_spin"]["result"] == "الجوكر"
+
+
+def test_tournament_category_scope(db_session):
+    import json
+
+    make_category(db_session, "عام")
+    grade = make_category(db_session, "أيام الخليقة")
+    scoped = models.Tournament(name="عباقرة خامسه", settings_json=json.dumps({"category_ids": [grade.id]}))
+    db_session.add(scoped)
+    db_session.commit()
+
+    m = make_match_with_session(db_session)
+    names = [c["name"] for c in ge.regular_categories(db_session, m.session)]
+    assert "عام" in names and "أيام الخليقة" not in names
+
+    m.tournament_id = scoped.id
+    db_session.commit()
+    db_session.refresh(m)
+    assert [c["name"] for c in ge.regular_categories(db_session, m.session)] == ["أيام الخليقة"]
+    assert [c["name"] for c in ge.remaining_by_category(db_session, m.session.id)] == ["أيام الخليقة"]

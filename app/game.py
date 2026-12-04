@@ -47,13 +47,39 @@ def save_state(db: Session, session: models.GameSession, state: dict) -> None:
     db.commit()
 
 
-def regular_categories(db: Session) -> list[dict]:
-    cats = (
-        db.query(models.Category)
-        .filter(models.Category.is_regular == True, models.Category.is_active == True)  # noqa: E712
-        .order_by(models.Category.id)
-        .all()
+def tournament_category_ids(tournament: Optional[models.Tournament]) -> list[int]:
+    """Category ids a tournament is restricted to (settings_json["category_ids"])."""
+    if not tournament or not tournament.settings_json:
+        return []
+    try:
+        ids = json.loads(tournament.settings_json).get("category_ids") or []
+        return [int(i) for i in ids]
+    except (TypeError, ValueError, AttributeError, json.JSONDecodeError):
+        return []
+
+
+def regular_categories(db: Session, session: Optional[models.GameSession] = None) -> list[dict]:
+    """Regular categories played in a session's tournament.
+
+    A tournament with ``category_ids`` in its settings plays only those
+    categories (in that order). Other tournaments play every regular category
+    that no tournament has claimed for itself.
+    """
+    query = db.query(models.Category).filter(
+        models.Category.is_regular == True, models.Category.is_active == True  # noqa: E712
     )
+    tournament = session.match.tournament if session is not None and session.match else None
+    scoped = tournament_category_ids(tournament)
+    if scoped:
+        order = {cid: i for i, cid in enumerate(scoped)}
+        cats = sorted(query.filter(models.Category.id.in_(scoped)).all(), key=lambda c: order[c.id])
+    else:
+        claimed: set[int] = set()
+        for t in db.query(models.Tournament).filter(models.Tournament.settings_json.isnot(None)).all():
+            claimed.update(tournament_category_ids(t))
+        if claimed:
+            query = query.filter(~models.Category.id.in_(claimed))
+        cats = query.order_by(models.Category.id).all()
     return [{"id": c.id, "name": c.name} for c in cats]
 
 
@@ -113,8 +139,9 @@ def available_count(db: Session, session_or_id: models.GameSession | int, catego
 
 
 def remaining_by_category(db: Session, session_or_id: models.GameSession | int) -> list[dict]:
+    session = session_or_id if isinstance(session_or_id, models.GameSession) else db.get(models.GameSession, int(session_or_id))
     out = []
-    for cat in regular_categories(db):
+    for cat in regular_categories(db, session):
         out.append({**cat, "remaining": available_count(db, session_or_id, cat["id"])})
     return out
 
@@ -124,7 +151,7 @@ def remaining_by_category(db: Session, session_or_id: models.GameSession | int) 
 # --------------------------------------------------------------------------- #
 def start_section(db: Session, session: models.GameSession, section: int) -> dict:
     state = load_state(session)
-    cats = regular_categories(db)
+    cats = regular_categories(db, session)
     key = str(section)
     if section not in scoring.section_order(db):
         raise GameError("invalid_transition")
@@ -498,7 +525,7 @@ def spin_wheel(db: Session, session: models.GameSession, team: str) -> dict:
     spins_key = f"spins_{team}"
     if wheel.get(spins_key, 0) <= 0:
         raise GameError("invalid_transition")
-    cats = regular_categories(db)
+    cats = regular_categories(db, session)
     segments = scoring.wheel_segments(cats)
     result = random.choice(segments)
     wheel[spins_key] -= 1
