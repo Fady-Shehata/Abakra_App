@@ -24,7 +24,7 @@
     <tbody>
     {% for tr_ in tournaments %}
     <tr>
-      <td><a href="/tournaments/{{ tr_.id }}"><strong>{{ tr_.name }}</strong></a></td>
+      <td><a href="/tournaments/{{ tr_.id }}"><strong>{{ tr_.name }}</strong></a>{% if current_tournament and current_tournament.id == tr_.id %} <span class="badge on">✓</span>{% endif %}</td>
       <td><span class="badge info">{{ t('status_' + tr_.status) }}</span></td>
       <td>{{ tr_.teams|length }}</td>
       <td><a class="btn sm primary" href="/tournaments/{{ tr_.id }}">📂 {{ t('open') }}</a></td>

@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Form, Request, UploadFile, File
 from fastapi.responses import RedirectResponse, HTMLResponse
 from sqlalchemy.orm import Session
 
-from . import config, models, security, i18n, standings as standings_mod, game as game_engine, scoring, match_service
+from . import config, models, security, i18n, standings as standings_mod, game as game_engine, scoring, match_service, scope
 from .database import get_db
 from .deps import render
 from .security import get_current_user, require_login, require_admin
@@ -59,6 +59,20 @@ def set_lang(request: Request, lang: str = Form(...)):
     return RedirectResponse(ref, 302)
 
 
+@router.post("/scope")
+def set_scope(request: Request, tournament_id: str = Form(""), db: Session = Depends(get_db),
+              user: models.User = Depends(require_login)):
+    from urllib.parse import urlparse
+    tid = int(tournament_id) if tournament_id.isdigit() and db.get(models.Tournament, int(tournament_id)) else None
+    scope.set_current_tournament(request, tid)
+    path = urlparse(request.headers.get("referer", "/")).path or "/"
+    if not path.startswith("/") or path.startswith("//"):
+        path = "/"
+    if path.startswith("/tournaments/"):  # a tournament's own page follows the switch
+        path = f"/tournaments/{tid}" if tid else "/tournaments"
+    return RedirectResponse(path, 302)
+
+
 # --------------------------------------------------------------------------- #
 # Dashboard
 # --------------------------------------------------------------------------- #
@@ -73,18 +87,27 @@ def home(request: Request, db: Session = Depends(get_db)):
 
 
 def dashboard(request: Request, db: Session, user: models.User):
-    total_teams = db.query(models.Team).count()
-    active_tournaments = db.query(models.Tournament).filter_by(status="active").count()
-    completed = db.query(models.Match).filter_by(status="completed").count()
-    scheduled = db.query(models.Match).filter(models.Match.status.in_(["scheduled", "ready"])).count()
-    remaining = db.query(models.Match).filter(models.Match.status != "completed").count()
+    tour = scope.current_tournament(request, db)
+    matches_q = db.query(models.Match)
+    if tour is not None:
+        matches_q = matches_q.filter(models.Match.tournament_id == tour.id)
+        total_teams = len(tour.teams)
+        active_tournaments = 1 if tour.status == "active" else 0
+    else:
+        total_teams = db.query(models.Team).count()
+        active_tournaments = db.query(models.Tournament).filter_by(status="active").count()
+    completed = matches_q.filter(models.Match.status == "completed").count()
+    scheduled = matches_q.filter(models.Match.status.in_(["scheduled", "ready"])).count()
+    remaining = matches_q.filter(models.Match.status != "completed").count()
     hosts = db.query(models.User).join(models.Role).filter(models.Role.name == config.ROLE_HOST,
                                                            models.User.is_active == True).count()  # noqa: E712
     # stats
-    top_match = db.query(models.Match).filter_by(status="completed").order_by(
+    top_match = matches_q.filter(models.Match.status == "completed").order_by(
         (models.Match.score_a + models.Match.score_b).desc()).first()
     cat_counts = []
-    for c in db.query(models.Category).filter_by(is_regular=True).all():
+    for c in scope.visible_categories(db, tour):
+        if not c.is_regular:
+            continue
         cnt = db.query(models.Question).filter_by(category_id=c.id, is_active=True).count()
         cat_counts.append({"name": c.name, "count": cnt})
     warnings = [c for c in cat_counts if c["count"] < 10]
@@ -99,7 +122,8 @@ def dashboard(request: Request, db: Session, user: models.User):
         "warnings": warnings,
         "top_match": top_match,
     }
-    tournaments = db.query(models.Tournament).order_by(models.Tournament.created_at.desc()).all()
+    tournaments = ([tour] if tour is not None else
+                   db.query(models.Tournament).order_by(models.Tournament.created_at.desc()).all())
     group_results = []
     for tr in tournaments:
         groups = []
@@ -127,6 +151,9 @@ def _render_teams(request: Request, db: Session, user: models.User,
     for tt in db.query(models.TournamentTeam).all():
         membership.setdefault(tt.team_id, set()).add(tt.tournament_id)
     teams = db.query(models.Team).order_by(models.Team.name).all()
+    if tournament_filter is None:
+        current = scope.current_tournament(request, db)
+        tournament_filter = current.id if current else None
     if tournament_filter:
         teams = [tm for tm in teams if tournament_filter in membership.get(tm.id, set())]
     return render(request, db, "teams.html", user=user, teams=teams, summary=summary,
@@ -294,7 +321,8 @@ async def teams_import(request: Request, file: UploadFile = File(...),
 @router.get("/categories", response_class=HTMLResponse)
 def categories_page(request: Request, db: Session = Depends(get_db),
                     user: models.User = Depends(require_admin)):
-    cats = db.query(models.Category).order_by(models.Category.id).all()
+    current = scope.current_tournament(request, db)
+    cats = scope.visible_categories(db, current)
     counts = {c.id: db.query(models.Question).filter_by(category_id=c.id, is_active=True).count()
               for c in cats}
     tournaments = db.query(models.Tournament).order_by(models.Tournament.id).all()
@@ -460,19 +488,32 @@ def category_delete(cid: int, db: Session = Depends(get_db),
 @router.get("/sections", response_class=HTMLResponse)
 def sections_page(request: Request, db: Session = Depends(get_db),
                   user: models.User = Depends(require_admin)):
+    tour = scope.current_tournament(request, db)
     return render(
         request, db, "sections.html",
         user=user,
-        sections=scoring.load_section_config(db),
+        sections=scoring.load_section_config(db, tournament=tour),
         section_templates=list(scoring.SECTION_TEMPLATES.values()),
+        own_sections=scoring.tournament_has_own_sections(tour),
     )
 
 
+@router.post("/sections/reset")
+def sections_reset(request: Request, db: Session = Depends(get_db),
+                   user: models.User = Depends(require_admin)):
+    tour = scope.current_tournament(request, db)
+    if tour is not None:
+        scoring.save_section_config(db, None, tournament=tour)
+        security.audit(db, user.id, "reset_sections", f"t={tour.id}")
+    return RedirectResponse("/sections", 302)
+
+
 @router.post("/sections/create")
-def section_create(name: str = Form(""), template_id: int = Form(2), order: int = Form(99),
+def section_create(request: Request, name: str = Form(""), template_id: int = Form(2), order: int = Form(99),
                    db: Session = Depends(get_db),
                    user: models.User = Depends(require_admin)):
-    rows = scoring.load_section_config(db)
+    tour = scope.current_tournament(request, db)
+    rows = scoring.load_section_config(db, tournament=tour)
     template_id = template_id if template_id in scoring.SECTION_TEMPLATES else 2
     new_id = max([row["id"] for row in rows] + [5]) + 1
     section_name = (name or "").strip() or scoring.SECTION_TEMPLATES[template_id]["name"]
@@ -484,17 +525,18 @@ def section_create(name: str = Form(""), template_id: int = Form(2), order: int 
         "enabled": True,
         "built_in": False,
     })
-    scoring.save_section_config(db, rows)
+    scoring.save_section_config(db, rows, tournament=tour)
     security.audit(db, user.id, "create_section", f"id={new_id} template={template_id}")
     return RedirectResponse("/sections", 302)
 
 
 @router.post("/sections/{sid}/update")
-def section_update(sid: int, name: str = Form(""), template_id: int = Form(2),
+def section_update(request: Request, sid: int, name: str = Form(""), template_id: int = Form(2),
                    order: int = Form(99), enabled: str = Form(""),
                    db: Session = Depends(get_db),
                    user: models.User = Depends(require_admin)):
-    rows = scoring.load_section_config(db)
+    tour = scope.current_tournament(request, db)
+    rows = scoring.load_section_config(db, tournament=tour)
     template_id = template_id if template_id in scoring.SECTION_TEMPLATES else 2
     for row in rows:
         if row["id"] == sid:
@@ -503,15 +545,16 @@ def section_update(sid: int, name: str = Form(""), template_id: int = Form(2),
             row["order"] = order
             row["enabled"] = enabled == "on"
             break
-    scoring.save_section_config(db, rows)
+    scoring.save_section_config(db, rows, tournament=tour)
     security.audit(db, user.id, "update_section", f"id={sid} template={template_id}")
     return RedirectResponse("/sections", 302)
 
 
 @router.post("/sections/{sid}/delete")
-def section_delete(sid: int, db: Session = Depends(get_db),
+def section_delete(request: Request, sid: int, db: Session = Depends(get_db),
                    user: models.User = Depends(require_admin)):
-    rows = scoring.load_section_config(db)
+    tour = scope.current_tournament(request, db)
+    rows = scoring.load_section_config(db, tournament=tour)
     changed = False
     next_rows = []
     for row in rows:
@@ -523,7 +566,7 @@ def section_delete(sid: int, db: Session = Depends(get_db),
             row["enabled"] = False
             next_rows.append(row)
     if changed:
-        scoring.save_section_config(db, next_rows)
+        scoring.save_section_config(db, next_rows, tournament=tour)
         security.audit(db, user.id, "delete_section", f"id={sid}")
     return RedirectResponse("/sections", 302)
 
@@ -531,16 +574,21 @@ def section_delete(sid: int, db: Session = Depends(get_db),
 # --------------------------------------------------------------------------- #
 # Questions
 # --------------------------------------------------------------------------- #
-@router.get("/questions", response_class=HTMLResponse)
-def questions_page(request: Request, db: Session = Depends(get_db),
-                   user: models.User = Depends(require_admin)):
-    cats = db.query(models.Category).order_by(models.Category.id).all()
+def _render_questions(request: Request, db: Session, user: models.User, summary: dict | None = None):
+    from . import question_store as qs
+    current = scope.current_tournament(request, db)
+    cats = scope.visible_categories(db, current)
+    cat_ids = [c.id for c in cats]
     counts = {c.id: db.query(models.Question).filter_by(category_id=c.id, is_active=True).count()
               for c in cats}
-    imports = db.query(models.QuestionImport).order_by(models.QuestionImport.created_at.desc()).limit(10).all()
-    from . import question_store as qs
+    imports_q = db.query(models.QuestionImport)
+    questions_q = db.query(models.Question)
+    if current is not None:
+        imports_q = imports_q.filter(models.QuestionImport.category_id.in_(cat_ids))
+        questions_q = questions_q.filter(models.Question.category_id.in_(cat_ids))
+    imports = imports_q.order_by(models.QuestionImport.created_at.desc()).limit(10).all()
     questions = (
-        db.query(models.Question)
+        questions_q
         .order_by(models.Question.category_id, models.Question.id.desc())
         .limit(500)
         .all()
@@ -563,7 +611,13 @@ def questions_page(request: Request, db: Session = Depends(get_db),
             "source_kind": src.kind if src else "import",
         })
     return render(request, db, "questions.html", user=user, categories=cats, counts=counts,
-                  imports=imports, summary=None, questions=q_rows)
+                  imports=imports, summary=summary, questions=q_rows)
+
+
+@router.get("/questions", response_class=HTMLResponse)
+def questions_page(request: Request, db: Session = Depends(get_db),
+                   user: models.User = Depends(require_admin)):
+    return _render_questions(request, db, user)
 
 
 @router.post("/questions/manual")
@@ -591,36 +645,7 @@ async def questions_import(request: Request, category_id: int = Form(...),
         file, lambda p, n: excel_import.import_questions_workbook(db, p, n, cat, user.id))
     # Re-render the full questions page (with the manage table) instead of a
     # thin summary-only shell so the admin can immediately review results.
-    cats = db.query(models.Category).order_by(models.Category.id).all()
-    counts = {c.id: db.query(models.Question).filter_by(category_id=c.id, is_active=True).count()
-              for c in cats}
-    imports = db.query(models.QuestionImport).order_by(models.QuestionImport.created_at.desc()).limit(10).all()
-    from . import question_store as qs
-    questions = (
-        db.query(models.Question)
-        .order_by(models.Question.category_id, models.Question.id.desc())
-        .limit(500)
-        .all()
-    )
-    q_rows = []
-    for q in questions:
-        content = qs.render_question(db, q, include_answer=True) or {}
-        src = q.source
-        q_rows.append({
-            "id": q.id,
-            "category_id": q.category_id,
-            "code": q.question_code,
-            "qtype": q.qtype,
-            "text": (content.get("text") or "").strip(),
-            "answer": (content.get("answer") or "").strip(),
-            "choices": content.get("choices") or [],
-            "explanation": (content.get("explanation") or "").strip(),
-            "difficulty": q.difficulty or "",
-            "is_active": q.is_active,
-            "source_kind": src.kind if src else "import",
-        })
-    return render(request, db, "questions.html", user=user, categories=cats, counts=counts,
-                  imports=imports, summary=summary, questions=q_rows)
+    return _render_questions(request, db, user, summary=summary)
 
 
 @router.post("/questions/{qid}/toggle-active")
@@ -721,6 +746,7 @@ def tournament_detail(tid: int, request: Request, db: Session = Depends(get_db),
     t = db.get(models.Tournament, tid)
     if not t:
         return RedirectResponse("/tournaments", 302)
+    scope.set_current_tournament(request, t.id)  # opening a tournament switches to it
     all_teams = db.query(models.Team).filter_by(is_active=True).order_by(models.Team.name).all()
     part_ids = {tt.team_id for tt in t.teams}
     group_tables = []
@@ -1078,13 +1104,18 @@ def matches_page(request: Request, db: Session = Depends(get_db),
                  user: models.User = Depends(require_admin)):
     # Order matches by their scheduled time (nulls last), then by creation
     # time as a stable tiebreaker so unscheduled matches stay grouped.
-    matches = db.query(models.Match).order_by(
+    current = scope.current_tournament(request, db)
+    matches_q = db.query(models.Match)
+    if current is not None:
+        matches_q = matches_q.filter(models.Match.tournament_id == current.id)
+    matches = matches_q.order_by(
         models.Match.scheduled_at.is_(None),
         models.Match.scheduled_at.asc(),
         models.Match.created_at.asc(),
     ).all()
     hosts = db.query(models.User).join(models.Role).filter(models.Role.name == config.ROLE_HOST).all()
-    tournaments = db.query(models.Tournament).order_by(models.Tournament.created_at.desc()).all()
+    tournaments = ([current] if current is not None else
+                   db.query(models.Tournament).order_by(models.Tournament.created_at.desc()).all())
     tour_data: dict[int, dict] = {}
     for t in tournaments:
         teams = [
@@ -1121,8 +1152,11 @@ def match_assign(mid: int, host_id: int = Form(...), scheduled_at: str = Form(""
 @router.get("/my-matches", response_class=HTMLResponse)
 def my_matches(request: Request, db: Session = Depends(get_db),
                user: models.User = Depends(require_login)):
-    matches = db.query(models.Match).filter(models.Match.host_id == user.id).order_by(
-        models.Match.scheduled_at.is_(None), models.Match.scheduled_at).all()
+    current = scope.current_tournament(request, db)
+    matches_q = db.query(models.Match).filter(models.Match.host_id == user.id)
+    if current is not None:
+        matches_q = matches_q.filter(models.Match.tournament_id == current.id)
+    matches = matches_q.order_by(models.Match.scheduled_at.is_(None), models.Match.scheduled_at).all()
     return render(request, db, "my_matches.html", user=user, matches=matches)
 
 
@@ -1143,8 +1177,8 @@ def match_score_page(mid: int, request: Request, db: Session = Depends(get_db),
         .order_by(models.ScoreEvent.created_at.asc(), models.ScoreEvent.id.asc())
         .all()
     )
-    section_order = scoring.section_order(db, include_disabled=True)
-    section_names = scoring.section_names(db, include_disabled=True)
+    section_order = scoring.section_order(db, include_disabled=True, tournament=m.tournament)
+    section_names = scoring.section_names(db, include_disabled=True, tournament=m.tournament)
     section_totals: dict[int, dict] = {}
     team_breakdowns = {
         "a": {
@@ -1300,10 +1334,12 @@ def settings_language(lang: str = Form(...), db: Session = Depends(get_db),
 @router.get("/reports", response_class=HTMLResponse)
 def reports_page(request: Request, db: Session = Depends(get_db),
                  user: models.User = Depends(require_admin)):
-    tournaments = db.query(models.Tournament).all()
-    score_matches = db.query(models.Match).filter(
-        models.Match.status == "completed"
-    ).order_by(
+    current = scope.current_tournament(request, db)
+    tournaments = [current] if current is not None else db.query(models.Tournament).all()
+    score_q = db.query(models.Match).filter(models.Match.status == "completed")
+    if current is not None:
+        score_q = score_q.filter(models.Match.tournament_id == current.id)
+    score_matches = score_q.order_by(
         models.Match.completed_at.is_(None),
         models.Match.completed_at.desc(),
         models.Match.created_at.desc(),

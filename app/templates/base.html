@@ -14,6 +14,16 @@
     <img class="logo" src="/static/img/game_logo.jpg" alt="game logo" onerror="this.onerror=null;this.src='/static/img/game_logo.svg'" />
     <span>{{ t('app_title') }}</span>
   </div>
+  <form method="post" action="/scope" class="scope-switcher">
+    <label for="scope-tournament">{{ t('tournament') }}</label>
+    <select id="scope-tournament" name="tournament_id" onchange="this.form.submit()">
+      <option value="">{{ 'كل البطولات' if lang.startswith('ar') else 'All tournaments' }}</option>
+      {% for tr in scope_tournaments or [] %}
+      <option value="{{ tr.id }}" {% if current_tournament and current_tournament.id == tr.id %}selected{% endif %}>{{ tr.name }}</option>
+      {% endfor %}
+    </select>
+    <noscript><button class="btn ghost sm" type="submit">✓</button></noscript>
+  </form>
   <div class="spacer"></div>
   <span class="user-chip"><i></i> {{ user.display_name }} · {{ user.role_name }}</span>
   <form method="post" action="/lang" style="display:inline">

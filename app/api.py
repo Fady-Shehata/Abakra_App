@@ -33,8 +33,8 @@ def _serialize_state(db: Session, match: models.Match) -> dict:
     session = match.session
     state = ge.load_state(session) if session else ge._default_state()
     remaining = ge.remaining_by_category(db, session) if session else []
-    section_names = scoring.section_names(db)
-    section_types = scoring.section_types(db)
+    section_names = scoring.section_names(db, tournament=match.tournament)
+    section_types = scoring.section_types(db, tournament=match.tournament)
     current = state.get("current")
     current_view = None
     if current:
@@ -84,7 +84,7 @@ def _serialize_state(db: Session, match: models.Match) -> dict:
         "last_spin": state.get("last_spin"),
         "remaining": remaining,
         "section_names": section_names,
-        "section_order": scoring.section_order(db),
+        "section_order": scoring.section_order(db, tournament=match.tournament),
         "section_types": section_types,
         "history": history,
         "winner_team_id": match.winner_team_id,
@@ -317,8 +317,12 @@ def _xlsx_response(rows: list[list], filename: str) -> StreamingResponse:
 @router.get("/reports/teams.xlsx")
 def report_teams_xlsx(request: Request, db: Session = Depends(get_db),
                       user: models.User = Depends(require_admin)):
+    from . import scope
     rows = [["id", "name", "level", "members", "active"]]
+    team_ids = scope.team_ids(db, scope.current_tournament(request, db))
     for t in db.query(models.Team).order_by(models.Team.name).all():
+        if team_ids is not None and t.id not in team_ids:
+            continue
         rows.append([t.id, t.name, t.level or "", "؛ ".join(m.name for m in t.members), "1" if t.is_active else "0"])
     return _xlsx_response(rows, "teams.xlsx")
 

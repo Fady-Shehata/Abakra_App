@@ -46,5 +46,11 @@ def render(request: Request, db: Session, name: str, user=None, **context):
         "ROLE_ADMIN": config.ROLE_ADMIN,
         "ROLE_HOST": config.ROLE_HOST,
     }
+    if user is not None:
+        from . import models, scope
+        base["current_tournament"] = scope.current_tournament(request, db)
+        base["scope_tournaments"] = (
+            db.query(models.Tournament).order_by(models.Tournament.created_at.desc()).all()
+        )
     base.update(context)
     return templates.TemplateResponse(request=request, name=name, context=base)

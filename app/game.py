@@ -69,6 +69,10 @@ def set_tournament_category_ids(tournament: models.Tournament, ids: list[int]) -
     tournament.settings_json = json.dumps(settings, ensure_ascii=False)
 
 
+def _tournament_of(session: Optional[models.GameSession]) -> Optional[models.Tournament]:
+    return session.match.tournament if session is not None and session.match else None
+
+
 def regular_categories(db: Session, session: Optional[models.GameSession] = None) -> list[dict]:
     """Regular categories played in a session's tournament.
 
@@ -164,10 +168,12 @@ def start_section(db: Session, session: models.GameSession, section: int) -> dic
     state = load_state(session)
     cats = regular_categories(db, session)
     key = str(section)
-    if section not in scoring.section_order(db):
+    tournament = _tournament_of(session)
+    if section not in scoring.section_order(db, tournament=tournament):
         raise GameError("invalid_transition")
-    section_type = scoring.section_type(db, section)
-    section_name = scoring.section_names(db).get(section, scoring.SECTION_NAMES.get(section_type, str(section)))
+    section_type = scoring.section_type(db, section, tournament=tournament)
+    section_name = scoring.section_names(db, tournament=tournament).get(
+        section, scoring.SECTION_NAMES.get(section_type, str(section)))
 
     if section_type == 1:
         plan = scoring.build_section1_plan(cats)
@@ -274,7 +280,8 @@ def select_question(
         state["current"] = {
             "usage_id": usage.id, "question_id": qid, "category_id": category_id,
             "category_name": db.get(models.Category, category_id).name,
-            "team": team, "section": section, "section_type": scoring.section_type(db, section),
+            "team": team, "section": section,
+            "section_type": scoring.section_type(db, section, tournament=_tournament_of(session)),
             "phase": "selected",
             "buzz_team": None, "via_joker": via_joker,
         }
@@ -386,7 +393,7 @@ def mark_wrong(db: Session, session: models.GameSession, host_id: Optional[int])
     cur = state.get("current")
     if not cur or cur["phase"] not in ("revealed",):
         raise GameError("reveal_first")
-    section_type = cur.get("section_type") or scoring.section_type(db, cur["section"])
+    section_type = cur.get("section_type") or scoring.section_type(db, cur["section"], tournament=_tournament_of(session))
     if scoring.SECTION_REBOUND.get(section_type):
         cur["phase"] = "rebound_open"
         save_state(db, session, state)
@@ -410,7 +417,7 @@ def open_rebound(db: Session, session: models.GameSession, host_id: Optional[int
     cur = state.get("current")
     if not cur or cur["phase"] != "revealed":
         raise GameError("invalid_transition")
-    section_type = cur.get("section_type") or scoring.section_type(db, cur["section"])
+    section_type = cur.get("section_type") or scoring.section_type(db, cur["section"], tournament=_tournament_of(session))
     if not scoring.SECTION_REBOUND.get(section_type):
         raise GameError("invalid_transition")
     cur["phase"] = "rebound_open"

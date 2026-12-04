@@ -87,16 +87,6 @@
   <h3>{{ t('teams') }} <span class="member-count-badge">{{ teams|length }}</span></h3>
   <div class="filter-bar">
     <input type="search" data-filter="#teams-table" placeholder="🔎 بحث بالاسم أو المرحلة..." />
-    {% if tournaments %}
-    <form method="get" action="/teams" style="display:inline">
-      <select name="tournament" onchange="this.form.submit()" style="width:auto">
-        <option value="">{{ t('tournaments') }}: الكل</option>
-        {% for tr in tournaments %}
-        <option value="{{ tr.id }}" {% if tournament_filter == tr.id %}selected{% endif %}>{{ tr.name }}</option>
-        {% endfor %}
-      </select>
-    </form>
-    {% endif %}
   </div>
   <p class="help">حدد بطولات كل فريق ثم اضغط 💾. لا يمكن إزالة فريق من بطولة لعب فيها مباريات بالفعل.</p>
   <table id="teams-table">
@@ -134,7 +124,7 @@
       <td>
         {% if tournaments %}
         <form method="post" action="/teams/{{ team.id }}/tournaments" class="tournament-checks">
-          <input type="hidden" name="back" value="/teams{% if tournament_filter %}?tournament={{ tournament_filter }}{% endif %}">
+          <input type="hidden" name="back" value="/teams">
           {% for tr in tournaments %}
           <label><input type="checkbox" name="tournament_ids" value="{{ tr.id }}" style="width:auto"
                         {% if tr.id in membership.get(team.id, []) %}checked{% endif %}> {{ tr.name }}</label>

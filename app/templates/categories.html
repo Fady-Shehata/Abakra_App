@@ -19,7 +19,8 @@
       <label style="margin-top:14px">{{ t('tournaments') }}</label>
       <div class="tournament-checks">
         {% for tr in tournaments %}
-        <label><input type="checkbox" name="tournament_ids" value="{{ tr.id }}" style="width:auto"> {{ tr.name }}</label>
+        <label><input type="checkbox" name="tournament_ids" value="{{ tr.id }}" style="width:auto"
+                      {% if current_tournament and current_tournament.id == tr.id %}checked{% endif %}> {{ tr.name }}</label>
         {% endfor %}
       </div>
       {% endif %}

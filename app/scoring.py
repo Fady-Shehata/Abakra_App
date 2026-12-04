@@ -96,23 +96,55 @@ def normalize_section_config(rows: list[dict] | None) -> list[dict]:
     return sorted(cleaned.values(), key=lambda row: (row["order"], row["id"]))
 
 
-def load_section_config(db, include_disabled: bool = True) -> list[dict]:
+TOURNAMENT_SECTIONS_KEY = "sections"  # key inside Tournament.settings_json
+
+
+def _tournament_settings(tournament) -> dict:
+    if tournament is None or not tournament.settings_json:
+        return {}
+    try:
+        data = json.loads(tournament.settings_json)
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def tournament_has_own_sections(tournament) -> bool:
+    return isinstance(_tournament_settings(tournament).get(TOURNAMENT_SECTIONS_KEY), list)
+
+
+def load_section_config(db, include_disabled: bool = True, tournament=None) -> list[dict]:
+    """Section config for a tournament: its own list if it has one, else the
+    shared default."""
     from . import models
-    setting = db.get(models.ApplicationSetting, SECTION_CONFIG_KEY)
-    rows = None
-    if setting:
-        try:
-            rows = json.loads(setting.value)
-        except json.JSONDecodeError:
-            rows = None
+    rows = _tournament_settings(tournament).get(TOURNAMENT_SECTIONS_KEY)
+    if not isinstance(rows, list):
+        rows = None
+        setting = db.get(models.ApplicationSetting, SECTION_CONFIG_KEY)
+        if setting:
+            try:
+                rows = json.loads(setting.value)
+            except json.JSONDecodeError:
+                rows = None
     config = normalize_section_config(rows)
     if include_disabled:
         return config
     return [row for row in config if row["enabled"]]
 
 
-def save_section_config(db, rows: list[dict]) -> None:
+def save_section_config(db, rows: list[dict] | None, tournament=None) -> None:
+    """Save to the tournament (``rows=None`` drops back to the default) or,
+    without a tournament, to the shared default."""
     from . import models
+    if tournament is not None:
+        settings = _tournament_settings(tournament)
+        if rows is None:
+            settings.pop(TOURNAMENT_SECTIONS_KEY, None)
+        else:
+            settings[TOURNAMENT_SECTIONS_KEY] = normalize_section_config(rows)
+        tournament.settings_json = json.dumps(settings, ensure_ascii=False)
+        db.commit()
+        return
     value = json.dumps(normalize_section_config(rows), ensure_ascii=False)
     setting = db.get(models.ApplicationSetting, SECTION_CONFIG_KEY)
     if setting:
@@ -122,31 +154,33 @@ def save_section_config(db, rows: list[dict]) -> None:
     db.commit()
 
 
-def section_names(db=None, include_disabled: bool = True) -> dict[int, str]:
+def section_names(db=None, include_disabled: bool = True, tournament=None) -> dict[int, str]:
     if db is None:
         return dict(SECTION_NAMES)
-    names = {row["id"]: row["name"] for row in load_section_config(db, include_disabled=include_disabled)}
+    names = {row["id"]: row["name"]
+             for row in load_section_config(db, include_disabled=include_disabled, tournament=tournament)}
     for sid, name in SECTION_NAMES.items():
         names.setdefault(sid, name)
     return names
 
 
-def section_order(db=None, include_disabled: bool = False) -> list[int]:
+def section_order(db=None, include_disabled: bool = False, tournament=None) -> list[int]:
     if db is None:
         return list(DEFAULT_SECTION_ORDER)
-    return [row["id"] for row in load_section_config(db, include_disabled=include_disabled)]
+    return [row["id"] for row in load_section_config(db, include_disabled=include_disabled, tournament=tournament)]
 
 
-def section_types(db=None, include_disabled: bool = True) -> dict[int, int]:
+def section_types(db=None, include_disabled: bool = True, tournament=None) -> dict[int, int]:
     if db is None:
         return {sid: sid for sid in SECTION_NAMES}
-    return {row["id"]: row["template_id"] for row in load_section_config(db, include_disabled=include_disabled)}
+    return {row["id"]: row["template_id"]
+            for row in load_section_config(db, include_disabled=include_disabled, tournament=tournament)}
 
 
-def section_type(db, section: int) -> int:
+def section_type(db, section: int, tournament=None) -> int:
     if db is None:
         return section
-    return section_types(db).get(int(section), int(section))
+    return section_types(db, tournament=tournament).get(int(section), int(section))
 
 
 def build_section1_plan(regular_categories: list) -> list[dict]:
